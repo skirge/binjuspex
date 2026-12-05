@@ -13,6 +13,7 @@ import os
 import platform
 import re
 import time
+from concurrent.futures import ThreadPoolExecutor, TimeoutError
 from pathlib import Path
 
 from binaryninja import *
@@ -51,6 +52,15 @@ parser: Parser
 func_annot_query: Query
 
 
+def initialize_parser() -> None:
+    global parser
+    global func_annot_query
+
+    c_language = Language(tsc.language())
+    parser = Parser(c_language)
+    func_annot_query = c_language.query(FUNC_ANNOT_QUERY_STR)
+
+
 class PseudoCDump(BackgroundTaskThread):
     """PseudoCDump class definition.
 
@@ -70,12 +80,16 @@ class PseudoCDump(BackgroundTaskThread):
     """
     FILE_SUFFIX = 'c'
     MAX_PATH = 255
+    DEFAULT_FUNCTION_TIMEOUT_SECONDS = 120
 
-    def __init__(self, bv: BinaryView, msg: str, destination_path: str):
+    def __init__(self, bv: BinaryView, msg: str, destination_path: str,
+                 function_timeout_seconds: float =
+                 DEFAULT_FUNCTION_TIMEOUT_SECONDS):
         """Inits PseudoCDump class"""
         BackgroundTaskThread.__init__(self, msg, can_cancel=True)
         self.bv = bv
         self.destination_path = destination_path
+        self.function_timeout_seconds = function_timeout_seconds
 
     def __get_function_name(self, function: Function) -> str:
         """This private method is used to normalize the name of the function
@@ -145,28 +159,35 @@ class PseudoCDump(BackgroundTaskThread):
             self.bv, disas_settings
         )
 
-        c_language = Language(tsc.language())
-        parser = Parser(c_language)
-        func_annot_query = c_language.query(FUNC_ANNOT_QUERY_STR)
+        initialize_parser()
 
         self.destination_path = self.__create_directory()
         renamed = fix_identifiers(self.bv)
         self.bv.update_analysis_and_wait()
         log_info(f'Number of functions to dump: {len(self.bv.functions)}')
-        count = 1
-        for function in self.bv.functions:
+        for count, function in enumerate(self.bv.functions, start=1):
             function_name = self.__get_function_name(function)
             log_info(f'Dumping function {function_name}')
             self.progress = "Dumping Pseudo C: %d/%d" % (
                 count, len(self.bv.functions))
-            force_analysis(self.bv, function)
-            pcode = get_pseudo_c(self.bv, function)
+            executor = ThreadPoolExecutor(max_workers=1)
+            future = executor.submit(
+                analyze_and_get_pseudo_c, self.bv, function)
+            try:
+                pcode = future.result(timeout=self.function_timeout_seconds)
+            except TimeoutError:
+                future.cancel()
+                log_warn(
+                    f'Skipping function {function_name}: dump exceeded '
+                    f'{self.function_timeout_seconds:g} seconds')
+                continue
+            finally:
+                executor.shutdown(wait=False)
             destination = os.path.join(
                 self.destination_path,
                 normalize_destination_file(function_name, self.FILE_SUFFIX))
             with open(destination, 'wb') as file:
                 file.write(bytes(pcode, 'utf-8'))
-            count += 1
         log_info(f'Done \nFiles saved in {self.destination_path}')
 
 
@@ -212,6 +233,11 @@ def force_analysis(bv: BinaryView, function: Function) -> None:
         )
         function.analysis_skipped = False
         bv.update_analysis_and_wait()
+
+
+def analyze_and_get_pseudo_c(bv: BinaryView, function: Function) -> str:
+    force_analysis(bv, function)
+    return get_pseudo_c(bv, function)
 
 def fix_identifiers(bv) -> bool:
     """
@@ -362,8 +388,26 @@ def dump_pseudo_c(bv: BinaryView, function=None) -> None:
     dump.start()
 
 
+def copy_function_pseudo_c(bv: BinaryView, function: Function) -> None:
+    """Copies the selected function's Pseudo C to the system clipboard."""
+    try:
+        from PySide6.QtGui import QGuiApplication
+    except ImportError:
+        log_error('Copying Pseudo C requires the Binary Ninja UI')
+        return
+
+    initialize_parser()
+    pseudo_c = analyze_and_get_pseudo_c(bv, function)
+    QGuiApplication.clipboard().setText(pseudo_c)
+    log_info(f'Copied Pseudo C for function at {function.start:#x}')
+
+
 """Register the plugin that will be called with an address argument.
 """
 PluginCommand.register_for_address('Binjuspex\\Pseudo C Dump',
                                    'Dumps Pseudo C for the whole code base',
                                    dump_pseudo_c)
+PluginCommand.register_for_function(
+    'Binjuspex\\Copy Selected Function Pseudo C',
+    'Copies Pseudo C for the selected function to the clipboard',
+    copy_function_pseudo_c)
