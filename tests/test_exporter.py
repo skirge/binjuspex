@@ -36,13 +36,19 @@ def test_long_filename_component_is_bounded_and_stable() -> None:
 
 
 def test_same_name_at_different_addresses_does_not_collide(tmp_path: Path) -> None:
-    exporter = FunctionExporter(tmp_path, lambda _: 'code', lambda _: 'same/name')
+    exporter = FunctionExporter(
+        tmp_path,
+        lambda _: 'code',
+        lambda _: 'same/name',
+        render_header=lambda _: 'header',
+    )
 
     first = exporter.export(FakeFunction(0x1000))
     second = exporter.export(FakeFunction(0x2000))
 
     assert first.pseudocode != second.pseudocode
     assert first.pseudocode.read_text(encoding='utf-8') == 'code'
+    assert first.header.read_text(encoding='utf-8') == 'header'
     assert second.pseudocode.read_text(encoding='utf-8') == 'code'
 
 
@@ -54,7 +60,8 @@ def test_export_is_cached_only_after_success(tmp_path: Path) -> None:
         calls += 1
         return 'code'
 
-    exporter = FunctionExporter(tmp_path, render, lambda _: 'function')
+    exporter = FunctionExporter(
+        tmp_path, render, lambda _: 'function', render_header=lambda _: 'header')
     function = FakeFunction(0x1000)
 
     first = exporter.export(function)
@@ -75,7 +82,8 @@ def test_failed_export_is_not_cached(tmp_path: Path) -> None:
             raise RuntimeError('render failed')
         return 'code'
 
-    exporter = FunctionExporter(tmp_path, render, lambda _: 'function')
+    exporter = FunctionExporter(
+        tmp_path, render, lambda _: 'function', render_header=lambda _: 'header')
     function = FakeFunction(0x1000)
 
     try:
@@ -89,6 +97,36 @@ def test_failed_export_is_not_cached(tmp_path: Path) -> None:
     assert dumped.pseudocode.exists()
 
 
+def test_failed_header_export_is_not_cached(tmp_path: Path) -> None:
+    calls = 0
+
+    def render_header(_: FakeFunction) -> str:
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            raise RuntimeError('header render failed')
+        return 'header'
+
+    exporter = FunctionExporter(
+        tmp_path,
+        lambda _: 'code',
+        lambda _: 'function',
+        render_header=render_header,
+    )
+    function = FakeFunction(0x1000)
+
+    try:
+        exporter.export(function)
+    except RuntimeError:
+        pass
+
+    dumped = exporter.export(function)
+
+    assert calls == 2
+    assert dumped.header.exists()
+    assert len(exporter) == 1
+
+
 def test_cancellation_after_render_does_not_write_or_cache(tmp_path: Path) -> None:
     cancelled = False
 
@@ -98,7 +136,12 @@ def test_cancellation_after_render_does_not_write_or_cache(tmp_path: Path) -> No
         return 'code'
 
     exporter = FunctionExporter(
-        tmp_path, render, lambda _: 'function', lambda: cancelled)
+        tmp_path,
+        render,
+        lambda _: 'function',
+        lambda: cancelled,
+        render_header=lambda _: 'header',
+    )
 
     try:
         exporter.export(FakeFunction(0x1000))

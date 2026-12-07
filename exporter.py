@@ -30,6 +30,7 @@ class DumpedFunction:
     start: int
     name: str
     pseudocode: Path
+    header: Path | None = None
 
 
 def sanitize_filename_component(value: str) -> str:
@@ -64,9 +65,11 @@ class FunctionExporter:
         render: Callable[[ExportableFunction], str],
         get_name: Callable[[ExportableFunction], str],
         is_cancelled: Callable[[], bool] = lambda: False,
+        render_header: Callable[[ExportableFunction], str] | None = None,
     ) -> None:
         self.output_directory = output_directory
         self._render = render
+        self._render_header = render_header
         self._get_name = get_name
         self._is_cancelled = is_cancelled
         self._cache: dict[int, DumpedFunction] = {}
@@ -82,11 +85,22 @@ class FunctionExporter:
         name = self._get_name(function)
         destination = self.output_directory / function_filename(name, function.start)
         pseudocode = self._render(function)
+        header = (
+            self._render_header(function)
+            if self._render_header is not None
+            else None
+        )
         if self._is_cancelled():
             raise ExportCancelled
         destination.write_text(pseudocode, encoding="utf-8", newline="\n")
+        header_destination = None
+        if header is not None:
+            header_destination = destination.with_suffix(".h")
+            header_destination.write_text(
+                header, encoding="utf-8", newline="\n")
 
-        dumped = DumpedFunction(function.start, name, destination)
+        dumped = DumpedFunction(
+            function.start, name, destination, header_destination)
         self._cache[function.start] = dumped
         return dumped
 

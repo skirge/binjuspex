@@ -14,16 +14,21 @@ import time
 from pathlib import Path
 
 from binaryninja import *
+from binaryninja.enums import TokenEscapingType
 
 import tree_sitter_c as tsc
 from tree_sitter import Language, Parser, Query
 import emoji
+from binaryninja.typeprinter import TypePrinter
 
+from .artifacts import ExportManifest, render_function_header
 from .exporter import ExportCancelled, FunctionExporter
 from .rendering import render_pseudo_c_lines
+from .string_indexer import StringIndexer
 
 # directory path to the current script
 CURRENT_DIR = Path(__file__).parent
+PLUGIN_VERSION = "1.2"
 
 # query to search tree-sitter's syntax tree for illegal identifier annotations
 FUNC_ANNOT_QUERY_STR = """
@@ -59,11 +64,21 @@ class PseudoCDump(BackgroundTaskThread):
         destination_path: A string containing the path of the folder where
             the Pseudo C code will be dumped.
     """
-    def __init__(self, bv: BinaryView, msg: str, destination_path: str):
+    def __init__(
+        self,
+        bv: BinaryView,
+        msg: str,
+        destination_path: str,
+        *,
+        export_functions: bool = True,
+        export_string_xrefs: bool = False,
+    ):
         """Inits PseudoCDump class"""
         BackgroundTaskThread.__init__(self, msg, can_cancel=True)
         self.bv = bv
         self.destination_path = destination_path
+        self.export_functions = export_functions
+        self.export_string_xrefs = export_string_xrefs
 
     def __get_function_name(self, function: Function) -> str:
         """Return the analyzed function name without modifying the BinaryView."""
@@ -94,36 +109,119 @@ class PseudoCDump(BackgroundTaskThread):
         global parser
         global func_annot_query
 
-        initialize_parser()
-
         self.destination_path = self.__create_directory()
-        self.bv.update_analysis_and_wait()
-        functions = list(self.bv.functions)
-        exporter = FunctionExporter(
-            Path(self.destination_path),
-            lambda function: get_pseudo_c(self.bv, function),
-            self.__get_function_name,
-            lambda: self.cancelled,
+        output_directory = Path(self.destination_path)
+        manifest = ExportManifest(
+            output_directory,
+            get_binary_metadata(self.bv),
+            PLUGIN_VERSION,
         )
-        log_info(f'Number of functions to dump: {len(functions)}')
-        for count, function in enumerate(functions, start=1):
-            if self.cancelled:
-                log_warn(
-                    f'Pseudo C dump cancelled after {len(exporter)} of '
-                    f'{len(functions)} functions')
-                return
-            function_name = self.__get_function_name(function)
-            log_info(f'Dumping function {function_name}')
-            self.progress = "Dumping Pseudo C: %d/%d" % (
-                count, len(functions))
+        status = "failed"
+        exporter = None
+        functions = []
+        current_function = None
+        current_name = None
+
+        try:
+            self.bv.update_analysis_and_wait()
+            if self.export_functions:
+                initialize_parser()
+                all_types_path = output_directory / "all_types.h"
+                type_count = write_all_types_header(self.bv, all_types_path)
+                manifest.set_all_types(all_types_path, type_count)
+                functions = list(self.bv.functions)
+                exporter = FunctionExporter(
+                    output_directory,
+                    lambda function: get_pseudo_c(self.bv, function),
+                    self.__get_function_name,
+                    lambda: self.cancelled,
+                    render_header=lambda function: render_function_header(
+                        function.type_tokens),
+                )
+                log_info(f'Number of functions to dump: {len(functions)}')
+                for count, function in enumerate(functions, start=1):
+                    if self.cancelled:
+                        raise ExportCancelled
+                    current_function = function
+                    current_name = self.__get_function_name(function)
+                    log_info(f'Dumping function {current_name}')
+                    self.progress = "Dumping Pseudo C: %d/%d" % (
+                        count, len(functions))
+                    manifest.add_function(exporter.export(function))
+
+            if self.export_string_xrefs:
+                current_function = None
+                current_name = None
+                string_xrefs_path = output_directory / "string_xrefs.json"
+                index = StringIndexer(
+                    self.bv,
+                    lambda: self.cancelled,
+                    self.__update_string_progress,
+                ).export(string_xrefs_path)
+                manifest.set_string_xrefs(
+                    string_xrefs_path,
+                    index.string_count,
+                    index.xref_count,
+                )
+            status = "complete"
+        except ExportCancelled:
+            status = "cancelled"
+        except Exception as error:
+            manifest.add_error(
+                error,
+                address=getattr(current_function, "start", None),
+                name=current_name,
+            )
+            log_error(f'Binjuspex export failed: {error}')
+        finally:
             try:
-                exporter.export(function)
-            except ExportCancelled:
+                manifest.write(status)
+            except Exception as error:
+                log_error(f'Could not write export manifest: {error}')
+
+        exported_count = len(exporter) if exporter is not None else 0
+        if status == "cancelled":
+            if self.export_functions:
                 log_warn(
-                    f'Pseudo C dump cancelled after {len(exporter)} of '
+                    f'Binjuspex export cancelled after {exported_count} of '
                     f'{len(functions)} functions')
-                return
-        log_info(f'Done \nFiles saved in {self.destination_path}')
+            else:
+                log_warn('Binjuspex string xref export cancelled')
+        elif status == "complete":
+            log_info(f'Done \nFiles saved in {self.destination_path}')
+
+    def __update_string_progress(self, current: int, total: int) -> None:
+        self.progress = f"Indexing string xrefs: {current}/{total}"
+
+
+def write_all_types_header(bv: BinaryView, destination: Path) -> int:
+    """Write all named Binary Ninja types and return their count."""
+    types = sorted(bv.types.items(), key=lambda item: str(item[0]))
+    if types:
+        definitions = TypePrinter.default.print_all_types(
+            types,
+            bv,
+            escaping=TokenEscapingType.NoTokenEscapingType,
+        ).rstrip()
+        contents = f"#pragma once\n\n{definitions}\n"
+    else:
+        contents = (
+            "#pragma once\n\n"
+            "/* No named types were discovered by Binary Ninja. */\n"
+        )
+    destination.write_text(contents, encoding="utf-8", newline="\n")
+    return len(types)
+
+
+def get_binary_metadata(bv: BinaryView) -> dict[str, object]:
+    """Return stable, non-sensitive BinaryView metadata for manifest.json."""
+    return {
+        "filename": ntpath.basename(bv.file.filename),
+        "view_type": getattr(bv, "view_type", None),
+        "architecture": getattr(getattr(bv, "arch", None), "name", None),
+        "platform": getattr(getattr(bv, "platform", None), "name", None),
+        "address_size": getattr(bv, "address_size", None),
+    }
 
 
 def get_pseudo_c(bv: BinaryView, function: Function) -> str:
@@ -184,25 +282,59 @@ def remove_function_annotations(src: str) -> str:
     # reconstruct source code from the list
     return "".join(src_list)
 
-def dump_pseudo_c(bv: BinaryView, function=None) -> None:
-    """
-    Receives path and instantiates PseudoCDump, and calls PseudoCDump 
-    to start the thread in the background.
-
-    Args:
-        bv: A Binary Ninja BinaryView instance which is a view on binary data,
-            and presents a queryable interface of a binary file.
-        function: None.
-    """
-    destination_path = get_directory_name_input('Destination')
-
-    if destination_path == None:
-        log_error(''
-                  'No directory was provided to save the decompiled Pseudo C')
+def start_export(
+    bv: BinaryView,
+    *,
+    export_functions: bool,
+    export_string_xrefs: bool,
+    label: str,
+) -> None:
+    """Prompt for an output directory and start one background export."""
+    destination_path = get_directory_name_input(f'{label} Destination')
+    if destination_path is None:
+        log_error('No directory was provided for the Binjuspex export')
         return
 
-    dump = PseudoCDump(bv, 'Starting the Pseudo C Dump...', destination_path)
-    dump.start()
+    task = PseudoCDump(
+        bv,
+        f'Starting {label}...',
+        destination_path,
+        export_functions=export_functions,
+        export_string_xrefs=export_string_xrefs,
+    )
+    task.start()
+
+
+def export_functions(bv: BinaryView) -> None:
+    start_export(
+        bv,
+        export_functions=True,
+        export_string_xrefs=False,
+        label='Export Functions',
+    )
+
+
+def export_string_xrefs(bv: BinaryView) -> None:
+    start_export(
+        bv,
+        export_functions=False,
+        export_string_xrefs=True,
+        label='Export String Xrefs',
+    )
+
+
+def export_bundle(bv: BinaryView) -> None:
+    start_export(
+        bv,
+        export_functions=True,
+        export_string_xrefs=True,
+        label='Export Bundle',
+    )
+
+
+def dump_pseudo_c(bv: BinaryView, function=None) -> None:
+    """Backward-compatible entry point for the former Pseudo C Dump command."""
+    export_functions(bv)
 
 
 def copy_function_pseudo_c(bv: BinaryView, function: Function) -> None:
@@ -221,9 +353,21 @@ def copy_function_pseudo_c(bv: BinaryView, function: Function) -> None:
 
 """Register the plugin that will be called with an address argument.
 """
-PluginCommand.register_for_address('Binjuspex\\Pseudo C Dump',
-                                   'Dumps Pseudo C for the whole code base',
-                                   dump_pseudo_c)
+PluginCommand.register(
+    'Binjuspex\\Export Functions',
+    'Exports Pseudo C, function headers, types, and a manifest',
+    export_functions,
+)
+PluginCommand.register(
+    'Binjuspex\\Export String Xrefs',
+    'Exports discovered strings and their code references',
+    export_string_xrefs,
+)
+PluginCommand.register(
+    'Binjuspex\\Export Bundle',
+    'Exports functions, types, string references, and a manifest',
+    export_bundle,
+)
 PluginCommand.register_for_function(
     'Binjuspex\\Copy Selected Function Pseudo C',
     'Copies Pseudo C for the selected function to the clipboard',
