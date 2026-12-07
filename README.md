@@ -7,6 +7,11 @@ This version adds some improvements from semgrep plugin but still dumps function
 with semgrep or other tool.
 tree-sitter-c needs to be added as submodule into plugin directory
 
+Exporting does not rename symbols or variables in the BinaryView. Output filenames
+use the form `<sanitized-function-name>@<address>.c`, so duplicate function names do
+not overwrite each other. A running export can be cancelled between functions. Tags
+displayed by Binary Ninja or other plugins are not included in exported source code.
+
 ```
 cd binjuspex
 git clone https://github.com/tree-sitter/tree-sitter-c

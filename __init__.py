@@ -10,10 +10,7 @@
 import calendar
 import ntpath
 import os
-import platform
-import re
 import time
-from concurrent.futures import ThreadPoolExecutor, TimeoutError
 from pathlib import Path
 
 from binaryninja import *
@@ -21,6 +18,9 @@ from binaryninja import *
 import tree_sitter_c as tsc
 from tree_sitter import Language, Parser, Query
 import emoji
+
+from .exporter import ExportCancelled, FunctionExporter
+from .rendering import render_pseudo_c_lines
 
 # directory path to the current script
 CURRENT_DIR = Path(__file__).parent
@@ -34,19 +34,6 @@ declarator: (function_declarator
     parameters: (parameter_list)
     . (identifier) @annotation))
 """
-
-# symbol types that are dumped in the pseudo C
-DUMPED_SYMBOL_TYPES = (
-    SymbolType.DataSymbol,
-    SymbolType.ImportedDataSymbol,
-    SymbolType.ExternalSymbol,
-    SymbolType.ImportAddressSymbol,
-    SymbolType.ImportedFunctionSymbol,
-    SymbolType.FunctionSymbol
-)
-
-# regex for valid identifier syntax
-VALID_IDENTIFIER_RE = re.compile(r"^[a-zA-Z_][a-zA-Z0-9_:]*")
 
 parser: Parser
 func_annot_query: Query
@@ -71,64 +58,19 @@ class PseudoCDump(BackgroundTaskThread):
         msg: A string containing the message displayed when started.
         destination_path: A string containing the path of the folder where
             the Pseudo C code will be dumped.
-    Class constants:
-        FILE_SUFFIX: The suffix of the filenames where the content of the
-            functions will be written. In this case, is a constant string 'c'
-            (file extension .c).
-
-        MAX_PATH: Maximum path length (255).            
     """
-    FILE_SUFFIX = 'c'
-    MAX_PATH = 255
-    DEFAULT_FUNCTION_TIMEOUT_SECONDS = 120
-
-    def __init__(self, bv: BinaryView, msg: str, destination_path: str,
-                 function_timeout_seconds: float =
-                 DEFAULT_FUNCTION_TIMEOUT_SECONDS):
+    def __init__(self, bv: BinaryView, msg: str, destination_path: str):
         """Inits PseudoCDump class"""
         BackgroundTaskThread.__init__(self, msg, can_cancel=True)
         self.bv = bv
         self.destination_path = destination_path
-        self.function_timeout_seconds = function_timeout_seconds
 
     def __get_function_name(self, function: Function) -> str:
-        """This private method is used to normalize the name of the function
-        being dumped. It tries to use the symbol of the function if it exists
-        and if the length of the destination path plus the length of the
-        symbol doesn't exceed MAX_PATH. Otherwise, it uses the address at the
-        start of the function. Again, it checks that the length of the
-        destination path plus the length of the address(sub_<address>) doesn't
-        exceed MAX_PATH. If the still exceeds MAX_PATH, it raises an exception.
-
-        Args:
-            function: A Binary Ninja Function instance containing
-                the current function to be dumped.
-        
-        Returns:
-            The string containing the normalized function name.
-
-        Raises:
-            File name too long for function <function> 
-            Try using a different path.
-        """
+        """Return the analyzed function name without modifying the BinaryView."""
         function_symbol = self.bv.get_symbol_at(function.start)
-
-        if hasattr(function_symbol,
-                   'short_name') and (len(self.destination_path) + len(
-                       function_symbol.short_name)) <= self.MAX_PATH:
+        if function_symbol is not None and function_symbol.short_name:
             return function_symbol.short_name
-        elif len(self.destination_path) + len(
-                'sub_%x' % (function.start)) <= self.MAX_PATH:
-            return 'sub_%x' % (function.start)
-        else:
-            if hasattr(function_symbol, 'short_name'):
-                raise ValueError('File name too long for function: '
-                                 f'{function_symbol.short_name!r}\n'
-                                 'Try using a different path')
-            else:
-                raise ValueError('File name too long for function: '
-                                 f'sub_{function.start:x}\n'
-                                 'Try using a different path')
+        return f'sub_{function.start:x}'
 
     def __create_directory(self) -> str:
         """This function creates a new directory with a name that is based on
@@ -152,163 +94,37 @@ class PseudoCDump(BackgroundTaskThread):
         global parser
         global func_annot_query
 
-        disas_settings = DisassemblySettings()
-        disas_settings.set_option(DisassemblyOption.ShowAddress, False)
-        disas_settings.set_option(DisassemblyOption.WaitForIL, True)
-        self.linear_obj = LinearViewObject.language_representation(
-            self.bv, disas_settings
-        )
-
         initialize_parser()
 
         self.destination_path = self.__create_directory()
-        renamed = fix_identifiers(self.bv)
         self.bv.update_analysis_and_wait()
-        log_info(f'Number of functions to dump: {len(self.bv.functions)}')
-        for count, function in enumerate(self.bv.functions, start=1):
+        functions = list(self.bv.functions)
+        exporter = FunctionExporter(
+            Path(self.destination_path),
+            lambda function: get_pseudo_c(self.bv, function),
+            self.__get_function_name,
+            lambda: self.cancelled,
+        )
+        log_info(f'Number of functions to dump: {len(functions)}')
+        for count, function in enumerate(functions, start=1):
+            if self.cancelled:
+                log_warn(
+                    f'Pseudo C dump cancelled after {len(exporter)} of '
+                    f'{len(functions)} functions')
+                return
             function_name = self.__get_function_name(function)
             log_info(f'Dumping function {function_name}')
             self.progress = "Dumping Pseudo C: %d/%d" % (
-                count, len(self.bv.functions))
-            executor = ThreadPoolExecutor(max_workers=1)
-            future = executor.submit(
-                analyze_and_get_pseudo_c, self.bv, function)
+                count, len(functions))
             try:
-                pcode = future.result(timeout=self.function_timeout_seconds)
-            except TimeoutError:
-                future.cancel()
+                exporter.export(function)
+            except ExportCancelled:
                 log_warn(
-                    f'Skipping function {function_name}: dump exceeded '
-                    f'{self.function_timeout_seconds:g} seconds')
-                continue
-            finally:
-                executor.shutdown(wait=False)
-            destination = os.path.join(
-                self.destination_path,
-                normalize_destination_file(function_name, self.FILE_SUFFIX))
-            with open(destination, 'wb') as file:
-                file.write(bytes(pcode, 'utf-8'))
+                    f'Pseudo C dump cancelled after {len(exporter)} of '
+                    f'{len(functions)} functions')
+                return
         log_info(f'Done \nFiles saved in {self.destination_path}')
 
-
-def normalize_destination_file(destination_file: str,
-                               filename_suffix: str) -> str:
-    """Normalizes the file name depending on the platform being run.
-    It will replace reserved characters with an underscore '_'
-
-    Args:
-        destination_file: A string containing the file name.
-
-        filename_suffix:  A string containing the file suffix
-            (file extension).
-    
-    Return:
-        The string containing the normalized file name.
-    """
-    if 'Windows' in platform.os.name:
-        normalized_destination_file = '.'.join(
-            (re.sub(r'[><:"/\\|\?\*]', '_',
-                    destination_file), filename_suffix))
-        return normalized_destination_file
-    else:
-        normalized_destination_file = '.'.join(
-            (re.sub(r'/', '_', destination_file), filename_suffix))
-        return normalized_destination_file
-
-
-def force_analysis(bv: BinaryView, function: Function) -> None:
-    """Binary Ninja may have skipped the analysis of the function being dumped.
-    It forces the analysis of the function if Binary ninja skipped it.
-    
-    Args:
-        bv: A Binary Ninja BinaryView instance which is a view on binary data,
-            and presents a queryable interface of a binary file.
-        function: A Binary Ninja Function instance containing
-            the current function to be dumped.
-    """
-    if function is not None and function.analysis_skipped:
-        log_warn(
-            ''
-            f'Analyzing the skipped function {bv.get_symbol_at(function.start)}'
-        )
-        function.analysis_skipped = False
-        bv.update_analysis_and_wait()
-
-
-def analyze_and_get_pseudo_c(bv: BinaryView, function: Function) -> str:
-    force_analysis(bv, function)
-    return get_pseudo_c(bv, function)
-
-def fix_identifiers(bv) -> bool:
-    """
-    Renames invalid identifiers ("invalid" from the C standard). Invalid
-    characters are replaced with "__". Renamed identifiers are updated in
-    the binary view (so pseudo C can be generated), however, they are later
-    reverted to avoid destructive renaming after performing psuedo-C dump.
-
-    Returns `True` if an identifier was renamed.
-    """
-    renamed = False
-
-    # track changes
-    state = bv.begin_undo_actions()
-
-    # global vars
-    #
-    # use a context manager to efficiently rename symbols. "Renaming"
-    # symbols here means defining a new symbol and undefining the old
-    # symbol.
-    with bv.bulk_modify_symbols():
-        for sym in bv.get_symbols():
-
-            if sym.type not in DUMPED_SYMBOL_TYPES:
-                continue
-
-            # some binaries add _ in beginning of symbols
-            # which confuses semgrep rules
-            identifier = sym.name
-            if identifier[0] == '_':
-                identifier = identifier[1:]
-                new_sym = Symbol(
-                    sym.type,
-                    sym.address,
-                    identifier,
-                )
-                bv.define_user_symbol(new_sym)
-                bv.undefine_user_symbol(sym)
-                renamed = True
-
-            if not VALID_IDENTIFIER_RE.fullmatch(identifier):
-                new_identifier = re.sub(r"[^a-zA-Z0-9_:]", "__", identifier)
-                new_sym = Symbol(
-                    sym.type,
-                    sym.address,
-                    new_identifier,
-                )
-                bv.define_user_symbol(new_sym)
-                bv.undefine_user_symbol(sym)
-
-                renamed = True
-
-        # local vars
-        #
-        # trigger a reanalysis of the function if a variable is renamed.
-        for func in bv.functions:
-            for var in func.vars:
-                try:
-                    identifier = var.name
-                    if not VALID_IDENTIFIER_RE.fullmatch(identifier):
-                        new_identifier = re.sub(r"[^a-zA-Z0-9_]", "__", identifier)
-                        var.set_name_async(new_identifier)
-
-                        renamed = True
-                except Exception as e:
-                    log_error(f'Exception occured during rename:{e}')
-
-    # commit changes
-    bv.commit_undo_actions(state)
-
-    return renamed
 
 def get_pseudo_c(bv: BinaryView, function: Function) -> str:
     """Gets the Pseudo C of the function being dumped. It stores every
@@ -317,8 +133,7 @@ def get_pseudo_c(bv: BinaryView, function: Function) -> str:
     dump.
 
     Args:
-        bv: A Binary Ninja BinaryView instance which is a view on binary data,
-            and presents a queryable interface of a binary file.
+        bv: Binary Ninja view containing the function.
         function: A Binary Ninja Function instance containing
             the current function to be dumped.
 
@@ -330,16 +145,18 @@ def get_pseudo_c(bv: BinaryView, function: Function) -> str:
     settings.set_option(DisassemblyOption.ShowAddress, False)
     settings.set_option(DisassemblyOption.WaitForIL, True)
     obj = LinearViewObject.language_representation(bv, settings)
-    cursor_end = LinearViewCursor(obj)
-    cursor_end.seek_to_address(function.highest_address)
-    body = bv.get_next_linear_disassembly_lines(cursor_end)
-    cursor_end.seek_to_address(function.highest_address)
-    header = bv.get_previous_linear_disassembly_lines(cursor_end)
+    cursor = LinearViewCursor(obj)
+    cursor.seek_to_address(function.highest_address)
+    body = bv.get_next_linear_disassembly_lines(cursor)
+    cursor.seek_to_address(function.highest_address)
+    header = bv.get_previous_linear_disassembly_lines(cursor)
 
-    pseudo_c = "\n".join(
-        emoji.replace_emoji(str(line.contents), replace="")
-        for line in header + body
-    )
+    # Linear View supplies the function declaration omitted by
+    # LanguageRepresentationFunction.get_linear_lines(). Pass only the
+    # DisassemblyTextLine payloads to the renderer, which removes UI tags.
+    lines = (line.contents for line in header + body)
+    pseudo_c = emoji.replace_emoji(
+        render_pseudo_c_lines(lines), replace="")
 
     return remove_function_annotations(pseudo_c)
     #return pseudo_c
@@ -397,7 +214,7 @@ def copy_function_pseudo_c(bv: BinaryView, function: Function) -> None:
         return
 
     initialize_parser()
-    pseudo_c = analyze_and_get_pseudo_c(bv, function)
+    pseudo_c = get_pseudo_c(bv, function)
     QGuiApplication.clipboard().setText(pseudo_c)
     log_info(f'Copied Pseudo C for function at {function.start:#x}')
 
